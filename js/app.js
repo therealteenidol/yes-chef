@@ -11,11 +11,49 @@ const SECTIONS = [
 const MEALS = ["desayuno", "comida", "cena"];
 const MEAL_LABEL = { desayuno: "Desayuno", comida: "Comida", cena: "Cena" };
 const DAYS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
-const MODELS = {
-  "claude-opus-5-5": "Claude Opus 5.5 (mejor calidad, recomendado)",
-  "claude-sonnet-5-5": "Claude Sonnet 5.5 (más barato)",
-  "claude-haiku-5-5": "Claude Haiku 5.5 (el más barato y rápido)",
+// Proveedores de IA: cada familia puede guardar una key de cada uno y elegir cuál usar.
+// El primer modelo de cada lista es el recomendado (el mismo orden que en la función "ai").
+const AI_PROVIDERS = {
+  anthropic: {
+    name: "Claude", company: "Anthropic", placeholder: "sk-ant-…",
+    where: `Consíguela en <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>, en API Keys (hace falta saldo en la cuenta).`,
+    models: {
+      "claude-opus-5-5": "Claude Opus 5.5 (mejor calidad, recomendado)",
+      "claude-sonnet-5-5": "Claude Sonnet 5.5 (más barato)",
+      "claude-haiku-5-5": "Claude Haiku 5.5 (el más barato y rápido)",
+    },
+  },
+  google: {
+    name: "Gemini", company: "Google", placeholder: "AIza…",
+    where: `Consíguela en <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com</a>, en Get API key (tiene un nivel gratis con límites).`,
+    models: {
+      "gemini-3.8-flash": "Gemini 3.8 Flash (buena calidad y barato, recomendado)",
+      "gemini-4-argon": "Gemini 4 Argon (mejor calidad, más caro)",
+      "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (el más barato y rápido)",
+    },
+  },
+  openai: {
+    name: "ChatGPT", company: "OpenAI", placeholder: "sk-…",
+    where: `Consíguela en <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">platform.openai.com</a>, en API keys (hace falta saldo en la cuenta; la suscripción de ChatGPT no sirve).`,
+    models: {
+      "gpt-6.2-sol": "GPT-6.2 Sol (calidad y precio equilibrados, recomendado)",
+      "gpt-6.3-astra": "GPT-6.3 Astra (mejor calidad, más caro)",
+      "gpt-6-luna": "GPT-6 Luna (el más barato y rápido)",
+    },
+  },
 };
+const OTHER_MODEL = "__otro";
+const aiProvider = () => (AI_PROVIDERS[S.family?.ai_provider] ? S.family.ai_provider : "anthropic");
+// Pistas de las keys guardadas ("sk-ant-api…abcd"); antes de la migración 0011 solo había la de Claude
+const keyHints = () => S.family?.ai_key_hints || (S.family?.api_key_hint ? { anthropic: S.family.api_key_hint } : {});
+const hasOwnKey = () => !!keyHints()[aiProvider()];
+const modelLabel = (prov, id) => AI_PROVIDERS[prov]?.models[id] || id;
+function modelOptions(prov, current) {
+  const models = AI_PROVIDERS[prov].models;
+  const custom = current && !models[current] ? current : "";
+  return Object.entries(models).map(([id, l]) => `<option value="${id}" ${id === current ? "selected" : ""}>${l}</option>`).join("") +
+    `<option value="${OTHER_MODEL}" ${custom ? "selected" : ""}>Otro modelo (escribir su nombre)…</option>`;
+}
 const BUY_RULES = {
   marca_blanca: "Marca blanca (Dia) o parecido",
   similar: "Lo más parecido, cualquier marca",
@@ -115,20 +153,23 @@ async function callAI(body) {
 }
 
 // ¿Se puede usar la IA? Con key propia, o con la de prueba mientras queden usos
-const trialInfo = () => (!S.family?.api_key_hint && S.ai?.trial) || null;
-const aiReady = () => !!S.family?.api_key_hint || (!!trialInfo() && trialInfo().used < trialInfo().limit);
+const trialInfo = () => (!hasOwnKey() && aiProvider() === "anthropic" && S.ai?.trial) || null;
+const aiReady = () => hasOwnKey() || (!!trialInfo() && trialInfo().used < trialInfo().limit);
 
 function aiNotice() {
   if (aiReady() && !trialInfo()) return "";
   const t = trialInfo();
-  const addKey = isAdmin() ? `añade vuestra API key de Claude en <a href="#/familia">Familia</a>` : "el administrador de la familia tiene que añadir la API key de Claude";
+  const name = AI_PROVIDERS[aiProvider()].name;
+  const addKey = isAdmin()
+    ? `añade vuestra API key de ${name} (o la de otra IA) en <a href="#/familia">Familia</a>`
+    : `el administrador de la familia tiene que añadir la API key de ${name} (o la de otra IA)`;
   if (!t) return `<div class="notice">Para generar menús con IA, ${addKey}.</div>`;
   if (t.used >= t.limit) return `<div class="notice">Habéis gastado los ${t.limit} usos de IA de prueba de este mes. Para seguir, ${addKey}.</div>`;
   return `<div class="notice">Estáis usando la IA de prueba: lleváis ${t.used} de ${t.limit} usos este mes${t.until ? ` (la prueba dura hasta el ${new Date(t.until + "T12:00:00").toLocaleDateString("es-ES", { day: "numeric", month: "long" })})` : ""}.</div>`;
 }
 
 async function loadAiStatus() {
-  const fam = S.family?.id, hint = S.family?.api_key_hint || null;
+  const fam = S.family?.id, hint = aiProvider() + JSON.stringify(keyHints());
   if (!fam || (S.ai && S.ai.fam === fam && S.ai.hint === hint)) return;
   try {
     const r = await callAI({ action: "ai_status" });
@@ -710,23 +751,31 @@ function familyView() {
   <article class="card">
     <h2>Inteligencia artificial</h2>
     ${admin ? `
-    <form data-form="apikey" class="stack">
-      <label>API key de Claude ${f.api_key_hint ? `<span class="muted small">(guardada: ${esc(f.api_key_hint)})</span>` : ""}
-        <input id="f-key" name="api_key" type="password" autocomplete="off" placeholder="${f.api_key_hint ? "Escribe una nueva para cambiarla" : "sk-ant-…"}"></label>
-      <p class="muted small">Se guarda cifrada y nunca vuelve al navegador. Consíguela en console.anthropic.com, en el apartado API Keys.</p>
-      ${trialInfo() ? `<p class="muted small">Mientras no pongáis una, se usa la IA de prueba: ${trialInfo().used} de ${trialInfo().limit} usos este mes.</p>` : ""}
-      <div class="row"><button class="btn">Guardar key</button>${f.api_key_hint ? `<button type="button" class="btn link danger" data-act="del-key">Borrar key</button>` : ""}</div>
-    </form>
+    <p class="muted small">Podéis guardar una API key de cada IA y elegir abajo cuál se usa. Se guardan cifradas y nunca vuelven al navegador.</p>
+    ${trialInfo() ? `<p class="muted small">Mientras no pongáis una, se usa la IA de prueba (Claude): ${trialInfo().used} de ${trialInfo().limit} usos este mes.</p>` : ""}
+    ${Object.entries(AI_PROVIDERS).map(([id, p]) => {
+      const hint = keyHints()[id];
+      return `<form data-form="apikey" data-provider="${id}" class="stack ai-key">
+      <label>API key de ${p.name} <span class="muted small">(${p.company})</span>${hint ? ` <span class="muted small">· guardada: ${esc(hint)}${id === aiProvider() ? " · en uso" : ""}</span>` : ""}
+        <input name="api_key" type="password" autocomplete="off" placeholder="${hint ? "Escribe una nueva para cambiarla" : p.placeholder}"></label>
+      <p class="muted small">${p.where}</p>
+      <div class="row"><button class="btn">Guardar key</button>${hint ? `<button type="button" class="btn link danger" data-act="del-key" data-provider="${id}">Borrar key</button>` : ""}</div>
+    </form>`;
+    }).join("")}
     <form data-form="settings" class="stack">
       <label>Nombre de la familia<input id="f-name" name="name" value="${esc(f.name)}" maxlength="100"></label>
-      <label>Modelo<select id="f-model" name="ai_model">${Object.entries(MODELS).map(([id, l]) => `<option value="${id}" ${id === f.ai_model ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label>IA que se usa<select id="f-provider" name="ai_provider">${Object.entries(AI_PROVIDERS).map(([id, p]) =>
+        `<option value="${id}" ${id === aiProvider() ? "selected" : ""}>${p.name}${keyHints()[id] ? "" : id === "anthropic" && S.ai?.trial ? " (prueba)" : " (sin key)"}</option>`).join("")}</select></label>
+      <label>Modelo<select id="f-model" name="ai_model">${modelOptions(aiProvider(), f.ai_model)}</select></label>
+      <label class="custom-model" ${AI_PROVIDERS[aiProvider()].models[f.ai_model] ? "hidden" : ""}>Nombre del modelo
+        <input id="f-model-other" name="ai_model_other" value="${AI_PROVIDERS[aiProvider()].models[f.ai_model] ? "" : esc(f.ai_model)}" maxlength="80" placeholder="Tal como lo escribe ${AI_PROVIDERS[aiProvider()].company}"></label>
       <label>¿Para cuántas personas se cocina?<select id="f-serv" name="servings">${servingsOptions(f.servings)}</select></label>
       <p class="muted small">La IA calcula las cantidades de la lista de la compra para este número de personas. Cámbialo solo si suele comer en casa alguien más (o menos) que los miembros de la familia.</p>
       <fieldset><legend>Comidas a planificar</legend>
         ${MEALS.map((m) => `<label class="inline"><input type="checkbox" name="meals" value="${m}" ${familyMeals().includes(m) ? "checked" : ""}> ${MEAL_LABEL[m]}</label>`).join("")}
       </fieldset>
       <button class="btn">Guardar ajustes</button>
-    </form>` : `<p class="muted">${f.api_key_hint ? "API key configurada" : trialInfo() ? `IA de prueba: ${trialInfo().used} de ${trialInfo().limit} usos este mes` : "Falta la API key: pídesela al administrador."} · Modelo: ${esc(MODELS[f.ai_model] || f.ai_model)}</p>`}
+    </form>` : `<p class="muted">IA: ${AI_PROVIDERS[aiProvider()].name} · ${hasOwnKey() ? "API key configurada" : trialInfo() ? `IA de prueba: ${trialInfo().used} de ${trialInfo().limit} usos este mes` : "Falta la API key: pídesela al administrador."} · Modelo: ${esc(modelLabel(aiProvider(), f.ai_model))}</p>`}
   </article>
   ${marketsCard()}
   <article class="card">
@@ -1060,10 +1109,13 @@ document.addEventListener("click", async (e) => {
         check(await sb.rpc("leave_family"));
         unsubscribe();
         return await refreshAll();
-      case "del-key":
-        if (!confirm("¿Borrar la API key? Si la app tiene IA de prueba se usará esa, con límite de usos; si no, no se podrán generar menús hasta añadir otra.")) return;
-        await callAI({ action: "save_api_key", api_key: "" });
-        return await refreshAll();
+      case "del-key": {
+        const prov = el.dataset.provider || "anthropic";
+        if (!confirm(`¿Borrar la API key de ${AI_PROVIDERS[prov].name}? Si tenéis key de otra IA se pasará a usar esa; si no, no se podrán generar menús hasta añadir otra (salvo la IA de prueba, si la hay).`)) return;
+        await callAI({ action: "save_api_key", provider: prov, api_key: "" });
+        await refreshAll();
+        return toast(`API key de ${AI_PROVIDERS[prov].name} borrada`);
+      }
     }
   } catch (err) {
     fail(err);
@@ -1079,6 +1131,16 @@ document.addEventListener("change", async (e) => {
       el.form.elements.name.value = p.name;
       el.form.elements.url.value = p.url;
     }
+    return;
+  }
+  if (el.form?.dataset.form === "settings" && (el.name === "ai_provider" || el.name === "ai_model")) {
+    const prov = el.form.elements.ai_provider.value;
+    if (el.name === "ai_provider") el.form.elements.ai_model.innerHTML = modelOptions(prov, Object.keys(AI_PROVIDERS[prov].models)[0]);
+    const other = el.form.elements.ai_model.value === OTHER_MODEL;
+    const box = el.form.querySelector(".custom-model");
+    box.hidden = !other;
+    box.querySelector("input").placeholder = `Tal como lo escribe ${AI_PROVIDERS[prov].company}`;
+    if (!other) el.form.elements.ai_model_other.value = "";
     return;
   }
   if (el.dataset.act === "double") {
@@ -1302,10 +1364,11 @@ document.addEventListener("submit", async (e) => {
       case "apikey": {
         const key = v("api_key");
         if (!key) break;
-        await callAI({ action: "save_api_key", api_key: key });
+        const prov = form.dataset.provider || "anthropic";
+        const r = await callAI({ action: "save_api_key", provider: prov, api_key: key });
         form.reset();
         await refreshAll();
-        toast("API key guardada");
+        toast(r?.provider === prov ? `API key de ${AI_PROVIDERS[prov].name} guardada y en uso` : `API key de ${AI_PROVIDERS[prov].name} guardada`);
         break;
       }
       case "market":
@@ -1319,14 +1382,25 @@ document.addEventListener("submit", async (e) => {
         await refreshAll();
         toast("Supermercado guardado");
         break;
-      case "settings":
-        check(await sb.rpc("update_family", {
-          p_name: v("name"), p_ai_model: v("ai_model"), p_servings: Number(v("servings")) || 0,
+      case "settings": {
+        const prov = v("ai_provider") || "anthropic";
+        const model = v("ai_model") === OTHER_MODEL ? v("ai_model_other") : v("ai_model");
+        if (!model) throw new Error("Escribe el nombre del modelo, o elige uno de la lista.");
+        const res = await sb.rpc("update_family", {
+          p_name: v("name"), p_ai_provider: prov, p_ai_model: model, p_servings: Number(v("servings")) || 0,
           p_meals: fd.getAll("meals").map(String),
-        }));
+        });
+        if (res.error && /function|schema cache/i.test(res.error.message)) {
+          throw new Error("Falta actualizar la base de datos: ejecuta supabase/migrations/0011_ai_providers.sql en Supabase (mira el README).");
+        }
+        check(res);
+        if (prov !== aiProvider() && !keyHints()[prov] && !(prov === "anthropic" && S.ai?.trial)) {
+          toast(`Ahora se usa ${AI_PROVIDERS[prov].name}: guarda su API key arriba para poder generar menús.`, 6000);
+        }
         await refreshAll();
         toast("Ajustes guardados");
         break;
+      }
       case "newpass":
         check(await sb.auth.updateUser({ password: String(fd.get("password")) }));
         closeModal();

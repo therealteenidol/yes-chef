@@ -1,6 +1,6 @@
 // Service worker: guarda la "carcasa" de la app para que abra rápido y funcione como app instalada.
 // Los datos (Supabase) siempre van por red.
-const CACHE = "yeschef-v18";
+const CACHE = "yeschef-v19";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./config.js", "./js/app.js", "./js/shopping.js", "./js/dia.js", "./js/dia-run.js", "./js/markets.js", "./js/adapters.js", "./dia.html", "./js/dia-popup.js", "./js/dia-bookmarklet.js",
   "./manifest.webmanifest", "./favicon.ico", "./icons/favicon-32.png", "./icons/icon-192.png", "./icons/logo.png",
