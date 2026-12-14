@@ -33,6 +33,7 @@ supabase/migrations/0005_buy_rules.sql     regla de compra de cada producto (mar
 supabase/migrations/0006_ai_trial.sql      límites de la IA de prueba
 supabase/migrations/0007_members_without_account.sql  miembros sin cuenta (hijos) y código para darles su cuenta
 supabase/migrations/0008_double_portion.sql          ración doble para quien come más de lo normal
+supabase/migrations/0010_purchase_history.sql        historial de la compra y lo que queda en casa
 js/dia.js, js/dia-run.js             asistente de compra (elige productos y llena el carrito)
 js/markets.js, js/adapters.js        supermercados preparados y lo propio de cada uno (Dia, Mercadona, Carrefour)
 dia.html, js/dia-popup.js, js/dia-bookmarklet.js  botón de la barra de marcadores (ordenador)
@@ -196,6 +197,15 @@ Por defecto usa **Claude Opus 5.5**. El administrador de la familia puede cambia
 - El plan gratis de Supabase **pausa el proyecto tras una semana sin uso**. Si pasa, se reactiva desde el panel de Supabase con un clic.
 - Si cambias la base de datos en el futuro, las nuevas migraciones irán en `supabase/migrations/` numeradas (`0002_…`), y se ejecutan igual desde el SQL Editor.
 - Si actualizas la app y el móvil sigue mostrando la versión vieja, cierra y vuelve a abrir la app (el service worker se actualiza solo).
+
+## Compra anterior: lo que queda en casa
+
+Cada producto que se marca como comprado en la lista (a mano o desde el asistente del súper) se apunta en un historial. Con él:
+
+- **Al generar la semana** sale «¿Os queda algo de la semana pasada?» con lo fresco de la última compra (pollo, verdura, yogures…). Lo que marques, y lo que escribas en «Otras cosas que tengáis», se lo pasa a la IA para que lo use en los primeros días.
+- **Al pasar el menú a la lista** sale «Antes de hacer la lista»: pregunta si os sigue quedando lo que dura más de una semana y ya comprasteis (huevos, aceite, arroz, especias…), y trae ya marcado lo que dijisteis que teníais al crear el menú. Lo marcado no se añade a la lista.
+
+Necesita ejecutar [`supabase/migrations/0010_purchase_history.sql`](supabase/migrations/0010_purchase_history.sql) en **SQL Editor** y volver a desplegar la función `ai`. Lo ya marcado como comprado al ejecutarla cuenta como compra anterior.
 
 ## Miembros sin cuenta (hijos)
 

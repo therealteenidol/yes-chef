@@ -506,3 +506,11 @@ a.btn { text-decoration: none; }
   font-size: .875rem; min-width: 280px; max-width: calc(100% - 32px);
   box-shadow: var(--elev-3);
 }
+
+/* Compra anterior: qué queda en casa */
+.leftovers { display: flex; flex-direction: column; gap: 8px; }
+.leftovers .member-picks { gap: 0 4px; }
+.stock-list { display: flex; flex-direction: column; }
+label.inline.stock-q { display: flex; align-items: flex-start; margin-right: 0; padding: 6px 0; }
+label.inline.stock-q input { margin-top: 3px; }
+.stock-q .sub { display: block; color: var(--on-surface-variant); font-size: .8125rem; }

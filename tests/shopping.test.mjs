@@ -38,3 +38,40 @@ test("productKey", () => {
   assert.equal(productKey("Pechugas de pollo"), productKey("pechuga de pollo fileteada"));
   assert.notEqual(productKey("Leche"), productKey("Leche de coco"));
 });
+
+import { sameProduct, isDurable, isFresh, stockQuestions } from "../js/shopping.js";
+
+test("reconoce el mismo producto con más o menos detalle", () => {
+  assert.ok(sameProduct("Aceite de oliva", "aceite de oliva virgen extra"));
+  assert.ok(sameProduct("Huevos", "huevo camperos"));
+  assert.ok(!sameProduct("Leche", "Pechuga de pollo"));
+});
+
+test("distingue lo que dura de lo fresco", () => {
+  assert.ok(isDurable("Huevos", "Lácteos y huevos"));
+  assert.ok(isDurable("Aceite de oliva", "Otros"));
+  assert.ok(isDurable("Arroz redondo", "Despensa"));
+  assert.ok(isDurable("Tomate frito", "Otros"));
+  assert.ok(!isDurable("Tomate", "Frutas y verduras"));
+  assert.ok(!isDurable("Pechuga de pollo", "Carne"));
+  assert.ok(isFresh("Pechuga de pollo", "Carne"));
+  assert.ok(!isFresh("Huevos", "Lácteos y huevos"));
+});
+
+test("pregunta por lo duradero ya comprado y por lo que os queda", () => {
+  const agg = [
+    { name: "Huevos", section: "Lácteos y huevos" },
+    { name: "Aceite de oliva", section: "Despensa" },
+    { name: "Pechuga de pollo", section: "Carne" },
+    { name: "Arroz", section: "Despensa" },
+    { name: "Tomate", section: "Frutas y verduras" },
+  ];
+  const history = [
+    { name: "Huevos camperos", section: "Lácteos y huevos", bought_at: "2026-12-08" },
+    { name: "Aceite de oliva virgen extra", section: "Despensa", bought_at: "2026-12-01" },
+    { name: "Pechuga de pollo", section: "Carne", bought_at: "2026-12-08" },
+    { name: "Tomate", section: "Frutas y verduras", bought_at: "2026-12-08" },
+  ];
+  const q = stockQuestions(agg, history, ["pollo"]);
+  assert.deepEqual(q.map((x) => [x.name, x.have]), [["Huevos", false], ["Aceite de oliva", false], ["Pechuga de pollo", true]]);
+});
