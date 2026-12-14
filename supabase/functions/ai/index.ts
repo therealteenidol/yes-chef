@@ -8,6 +8,9 @@
 //                                               leftovers: lo que sobró de la compra anterior)
 //   ingredients    { week_start }               calcula ingredientes de hasta 6 platos pendientes
 //   regenerate     { item_id, hint }            cambia un plato (común o de un miembro) por otro
+//   recipe         { item_id }                  escribe la receta de un plato que ya tiene ingredientes
+//                                               (los platos nuevos ya la traen con "ingredients" y "regenerate")
+//   merge_list     { names }                    junta productos repetidos de la lista de la compra
 //   save_supermarket   { id?, name, url, username, password?, clear_password?, is_main }
 //                                               (solo admin) crea o edita un supermercado; la contraseña
 //                                               se guarda cifrada y nunca se devuelve
@@ -17,7 +20,7 @@
 //                                               de entrada de la web del súper
 //   ai_status                                   si hay key propia y, si no, los usos de prueba del mes
 //
-// Si la familia no tiene key, generate_week / ingredients / regenerate usan la clave de prueba
+// Si la familia no tiene key, las acciones de IA usan la clave de prueba
 // (secreto ANTHROPIC_API_KEY_DEFAULT) con límite de usos: ver "Clave de prueba" más abajo.
 
 import Anthropic from "npm:@anthropic-ai/sdk@1.7.0";
@@ -54,9 +57,10 @@ type Family = {
   id: string; name: string; ai_model: string; servings: number; meals: string[]; tips: string;
 };
 type Ingredient = { name: string; quantity: string; section: string };
+type Recipe = { minutes: number; steps: string[] };
 type MenuItem = {
   id: number; day: number; meal: string; dish: string; notes: string; ingredients: Ingredient[] | null;
-  members: string[] | null;
+  members: string[] | null; recipe?: Recipe | null;
 };
 type Member = { id: string; name: string; notes: string; label: string; portions: number };
 
@@ -219,6 +223,46 @@ const NAME_RULES =
   '(no mezcles "muslo de pollo" y "muslo de pollo troceado", "pan de barra" y "barra de pan", ' +
   '"queso parmesano rallado" y "queso rallado": elige uno y repítelo). ' +
   "Solo usa nombres distintos si en la tienda son productos distintos (tomate y tomate triturado, leche y leche de coco).";
+
+// Receta de cada plato: se pide junto con los ingredientes para que use justo lo que se compra
+const recipeSchema = {
+  type: "object",
+  properties: {
+    minutes: { type: "integer", description: "Tiempo total aproximado en minutos" },
+    steps: {
+      type: "array",
+      description: "Pasos en orden, de 3 a 10, cada uno una o dos frases",
+      items: { type: "string" },
+    },
+  },
+  required: ["minutes", "steps"],
+  additionalProperties: false,
+};
+
+const RECIPE_RULES =
+  "Receta: pasos cortos y claros para una cocina de casa, en orden, con cantidades, tiempos y fuego cuando importe " +
+  '(p.ej. "Sofríe la cebolla 5 min a fuego medio"). Usa SOLO los ingredientes de la lista del plato, más agua, sal, ' +
+  "aceite de oliva y especias básicas que hay en cualquier casa; si un paso necesita algo más, añádelo a la lista. " +
+  "Aquí sí va cómo se prepara cada cosa (picado, troceado, en dados). " +
+  "Las cantidades son para las raciones indicadas del plato.";
+
+function cleanRecipe(r: unknown): Recipe | null {
+  const o = r as { minutes?: unknown; steps?: unknown } | null;
+  const steps = (Array.isArray(o?.steps) ? o!.steps : [])
+    .map((t) => String(t ?? "").trim().slice(0, 500)).filter(Boolean).slice(0, 15);
+  if (!steps.length) return null;
+  const minutes = Math.round(Number(o?.minutes));
+  return { minutes: minutes > 0 && minutes < 24 * 60 ? minutes : 0, steps };
+}
+
+// Si falta la columna "recipe", el mensaje dice qué migración ejecutar
+function checkRecipeColumn(error: { message?: string } | null) {
+  if (!error) return;
+  if (/recipe/i.test(error.message ?? "")) {
+    throw new UserError("Falta ejecutar la migración 0009_recipes.sql en Supabase (mira el README).", 500);
+  }
+  throw error;
+}
 
 // Nombres que ya salen en otros platos de la semana, para que Claude los reutilice tal cual
 function usedNames(week: MenuItem[], skip?: number): string {
@@ -417,15 +461,15 @@ async function fillIngredients(db: SupabaseClient, family: Family, apiKey: strin
     const up = await db.from("menu_items").update({ ingredients: [] }).eq("id", p.id).is("ingredients", null);
     if (up.error) throw up.error;
   }
-  const pending = withServings.filter((p) => p.servings > 0).slice(0, 6);
+  const pending = withServings.filter((p) => p.servings > 0).slice(0, 5);
   if (!pending.length) return { ok: true, remaining: 0 };
 
   const prompt =
     ctx.text + "\n\n" +
-    "Calcula la lista de ingredientes para comprar de cada plato, para las raciones que se indican en cada uno " +
-    "(algunos platos son solo para algún miembro). " +
+    "Para cada plato, calcula la lista de ingredientes para comprar y escribe su receta, para las raciones que se " +
+    "indican en cada uno (algunos platos son solo para algún miembro). " +
     "No incluyas agua, sal ni aceite de oliva salvo cantidades grandes. Usa cantidades de compra realistas.\n" +
-    NAME_RULES + usedNames(all) + "\n\nPlatos:\n" +
+    NAME_RULES + "\n" + RECIPE_RULES + usedNames(all) + "\n\nPlatos:\n" +
     pending.map((p) => {
       const who = (p.members ?? []).length ? `, solo para ${namesOf(p.members, ctx.members)}` : "";
       return `- id ${p.id} (${p.servings} ${p.servings === 1 ? "ración" : "raciones"}${who}): ${p.dish}${p.notes ? ` (${p.notes})` : ""}`;
@@ -437,8 +481,8 @@ async function fillIngredients(db: SupabaseClient, family: Family, apiKey: strin
         type: "array",
         items: {
           type: "object",
-          properties: { id: { type: "integer" }, ingredients: ingredientSchema },
-          required: ["id", "ingredients"],
+          properties: { id: { type: "integer" }, ingredients: ingredientSchema, recipe: recipeSchema },
+          required: ["id", "ingredients", "recipe"],
           additionalProperties: false,
         },
       },
@@ -446,15 +490,17 @@ async function fillIngredients(db: SupabaseClient, family: Family, apiKey: strin
     required: ["dishes"],
     additionalProperties: false,
   };
-  const out = await claudeJson<{ dishes: { id: number; ingredients: unknown }[] }>(
-    apiKey, family, prompt, schema, "low", 16000,
+  const out = await claudeJson<{ dishes: { id: number; ingredients: unknown; recipe: unknown }[] }>(
+    apiKey, family, prompt, schema, "low", 20000,
   );
-  const byId = new Map(out.dishes.map((d) => [Number(d.id), d.ingredients]));
+  const byId = new Map(out.dishes.map((d) => [Number(d.id), d]));
   for (const p of pending) {
     // Si Claude se salta un plato lo dejamos con lista vacía para no entrar en bucle
-    const ingredients = cleanIngredients(byId.get(Number(p.id)) ?? []);
-    const up = await db.from("menu_items").update({ ingredients }).eq("id", p.id).is("ingredients", null);
-    if (up.error) throw up.error;
+    const got = byId.get(Number(p.id));
+    const ingredients = cleanIngredients(got?.ingredients ?? []);
+    const up = await db.from("menu_items").update({ ingredients, recipe: cleanRecipe(got?.recipe) })
+      .eq("id", p.id).is("ingredients", null);
+    checkRecipeColumn(up.error);
   }
   const { count } = await db
     .from("menu_items").select("id", { count: "exact", head: true })
@@ -496,23 +542,56 @@ async function regenerate(db: SupabaseClient, family: Family, apiKey: string, bo
     (item.dish ? ` que sustituya a "${item.dish}"` : "") + " y no repita lo que ya hay en la semana.";
   if (hint) prompt += `\nPetición concreta: ${hint}`;
   const servings = Math.max(1, dishServings(item as MenuItem, week, ctx.servings, portions));
-  prompt += `\nIncluye los ingredientes a comprar para ${servings} ${servings === 1 ? "ración" : "raciones"} (sin agua ni sal). En notes, una nota muy breve o cadena vacía.`;
-  prompt += "\n" + NAME_RULES + usedNames(week, item.id);
+  prompt += `\nIncluye los ingredientes a comprar y la receta, para ${servings} ${servings === 1 ? "ración" : "raciones"} (sin agua ni sal en los ingredientes). En notes, una nota muy breve o cadena vacía.`;
+  prompt += "\n" + NAME_RULES + "\n" + RECIPE_RULES + usedNames(week, item.id);
   const schema = {
     type: "object",
-    properties: { dish: { type: "string" }, notes: { type: "string" }, ingredients: ingredientSchema },
-    required: ["dish", "notes", "ingredients"],
+    properties: {
+      dish: { type: "string" }, notes: { type: "string" }, ingredients: ingredientSchema, recipe: recipeSchema,
+    },
+    required: ["dish", "notes", "ingredients", "recipe"],
     additionalProperties: false,
   };
-  const out = await claudeJson<{ dish: string; notes: string; ingredients: unknown }>(
-    apiKey, family, prompt, schema, "low", 8000,
+  const out = await claudeJson<{ dish: string; notes: string; ingredients: unknown; recipe: unknown }>(
+    apiKey, family, prompt, schema, "low", 10000,
   );
   const up = await db.from("menu_items").update({
     dish: String(out.dish).slice(0, 200), notes: String(out.notes ?? "").slice(0, 500),
-    ingredients: cleanIngredients(out.ingredients),
+    ingredients: cleanIngredients(out.ingredients), recipe: cleanRecipe(out.recipe),
   }).eq("id", item.id);
-  if (up.error) throw up.error;
+  checkRecipeColumn(up.error);
   return { ok: true };
+}
+
+// Receta de un plato que ya tiene sus ingredientes (platos de antes de que hubiera recetas):
+// se escribe con esos ingredientes para que cuadre con lo que se ha comprado
+async function writeRecipe(db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
+  const { data: item, error } = await db.from("menu_items").select("*").eq("id", Number(body.item_id)).maybeSingle();
+  if (error) throw error;
+  if (!item || item.family_id !== family.id) throw new UserError("Plato no encontrado", 404);
+  if (!item.dish) throw new UserError("Este plato está vacío");
+  const ingredients = (item.ingredients ?? []) as Ingredient[];
+  if (!ingredients.length) throw new UserError("Calcula antes los ingredientes de este plato.");
+  const { data: weekData } = await db
+    .from("menu_items").select("id, day, meal, dish, notes, ingredients, members")
+    .eq("family_id", family.id).eq("week_start", item.week_start);
+  const ctx = await familyContext(db, family);
+  const portions = new Map(ctx.members.map((m) => [m.id, m.portions] as [string, number]));
+  const servings = Math.max(1, dishServings(item as MenuItem, (weekData ?? []) as MenuItem[], ctx.servings, portions));
+  const who = (item.members ?? []).length ? `, solo para ${namesOf(item.members, ctx.members)}` : "";
+  const prompt =
+    ctx.text + "\n\n" +
+    `Escribe la receta de "${item.dish}"${item.notes ? ` (${item.notes})` : ""} para ${servings} ` +
+    `${servings === 1 ? "ración" : "raciones"}${who}.\n` + RECIPE_RULES + "\n\nIngredientes comprados:\n" +
+    ingredients.map((i) => `- ${i.name}${i.quantity ? ` (${i.quantity})` : ""}`).join("\n");
+  const out = await claudeJson<{ recipe: unknown }>(apiKey, family, prompt, {
+    type: "object", properties: { recipe: recipeSchema }, required: ["recipe"], additionalProperties: false,
+  }, "low", 6000);
+  const recipe = cleanRecipe(out.recipe);
+  if (!recipe) throw new UserError("Claude no devolvió la receta. Inténtalo de nuevo.", 502);
+  const up = await db.from("menu_items").update({ recipe }).eq("id", item.id);
+  checkRecipeColumn(up.error);
+  return { ok: true, recipe };
 }
 
 // Repaso final de la lista: Claude dice qué nombres son el mismo producto y la app suma las cantidades
@@ -689,11 +768,14 @@ async function aiStatus(admin: SupabaseClient, familyId: string) {
   return { own_key: false, trial: { used: row?.calls ?? 0, limit: trial.familyLimit, until: trial.until || null } };
 }
 
+const AI_ACTIONS = ["generate_week", "ingredients", "regenerate", "recipe", "merge_list"];
+
 function runAction(action: string, db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
   switch (action) {
     case "generate_week": return generateWeek(db, family, apiKey, body);
     case "ingredients": return fillIngredients(db, family, apiKey, body);
     case "regenerate": return regenerate(db, family, apiKey, body);
+    case "recipe": return writeRecipe(db, family, apiKey, body);
     case "merge_list": return mergeList(family, apiKey, body);
     default: throw new UserError("Acción desconocida", 404);
   }
@@ -752,7 +834,7 @@ Deno.serve(async (req) => {
     if (action === "market_login") return json(await marketLogin(admin, family.id, body));
 
     if (action === "ai_status") return json(await aiStatus(admin, family.id));
-    if (!["generate_week", "ingredients", "regenerate"].includes(action)) throw new UserError("Acción desconocida", 404);
+    if (!AI_ACTIONS.includes(action)) throw new UserError("Acción desconocida", 404);
 
     const { data: secret } = await admin.from("family_secrets").select("api_key_enc").eq("family_id", family.id).maybeSingle();
     if (secret) {

@@ -339,6 +339,10 @@ details summary { cursor: pointer; color: var(--primary); font-weight: 500; padd
 .meal .badge { margin-top: 4px; background: var(--tertiary-container); color: var(--on-tertiary-container); }
 ul.ing { margin: 8px 0 0; padding-left: 20px; }
 ul.ing li { padding: 2px 0; }
+details.recipe { border: 1px solid var(--outline-variant); border-radius: var(--shape-m); padding: 4px 16px 8px; }
+ol.steps { margin: 4px 0 0; padding-left: 22px; }
+ol.steps li { padding: 4px 0; line-height: 1.45; }
+ol.steps li::marker { color: var(--primary); font-weight: 700; }
 
 /* ---------- Lista de la compra ---------- */
 .add-row {
