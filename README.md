@@ -33,6 +33,7 @@ supabase/migrations/0005_buy_rules.sql     regla de compra de cada producto (mar
 supabase/migrations/0006_ai_trial.sql      límites de la IA de prueba
 supabase/migrations/0007_members_without_account.sql  miembros sin cuenta (hijos) y código para darles su cuenta
 supabase/migrations/0008_double_portion.sql          ración doble para quien come más de lo normal
+supabase/migrations/0009_recipes.sql                 receta de cada plato del menú
 js/dia.js, js/dia-run.js             asistente de compra (elige productos y llena el carrito)
 js/markets.js, js/adapters.js        supermercados preparados y lo propio de cada uno (Dia, Mercadona, Carrefour)
 dia.html, js/dia-popup.js, js/dia-bookmarklet.js  botón de la barra de marcadores (ordenador)
@@ -50,7 +51,7 @@ supabase/functions/ai/index.ts       función que habla con Claude
 3. Haz lo mismo con [`supabase/migrations/0002_grants.sql`](supabase/migrations/0002_grants.sql) (da a la app permiso para usar las tablas; sin él sale *permission denied for table profiles*).
 4. Y con [`supabase/migrations/0003_supermarkets.sql`](supabase/migrations/0003_supermarkets.sql) (crea los supermercados de la familia).
 5. Y con [`supabase/migrations/0004_menu_variants.sql`](supabase/migrations/0004_menu_variants.sql) (permite platos distintos para cada miembro).
-6. Y con el resto de archivos de `supabase/migrations/`, en orden (0005, 0006, 0007, 0008…). El 0007 permite añadir miembros sin cuenta, como los hijos, y el 0008 marcar a quien come el doble.
+6. Y con el resto de archivos de `supabase/migrations/`, en orden (0005, 0006, 0007, 0008…). El 0007 permite añadir miembros sin cuenta, como los hijos, y el 0008 marcar a quien come el doble. El 0009 guarda la receta de cada plato.
 
 ### 2. Configurar el inicio de sesión
 
@@ -196,6 +197,12 @@ Por defecto usa **Claude Opus 5.5**. El administrador de la familia puede cambia
 - El plan gratis de Supabase **pausa el proyecto tras una semana sin uso**. Si pasa, se reactiva desde el panel de Supabase con un clic.
 - Si cambias la base de datos en el futuro, las nuevas migraciones irán en `supabase/migrations/` numeradas (`0002_…`), y se ejecutan igual desde el SQL Editor.
 - Si actualizas la app y el móvil sigue mostrando la versión vieja, cierra y vuelve a abrir la app (el service worker se actualiza solo).
+
+## Recetas
+
+Cada plato del menú trae su receta (pasos y tiempo aproximado). La IA la escribe a la vez que calcula los ingredientes, así la receta usa justo lo que va a la lista de la compra, para las raciones de ese plato (platos propios de un miembro incluidos). Se ve al tocar el plato en **Menú**. Los platos que ya tenían ingredientes de antes muestran **Escribir la receta con IA**, que la escribe con esos mismos ingredientes. Si cambias el nombre de un plato a mano, su receta se borra y se vuelve a escribir al calcular los ingredientes.
+
+Necesita ejecutar [`supabase/migrations/0009_recipes.sql`](supabase/migrations/0009_recipes.sql) en **SQL Editor** y volver a desplegar la función `ai`.
 
 ## Miembros sin cuenta (hijos)
 
