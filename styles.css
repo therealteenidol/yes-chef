@@ -518,3 +518,8 @@ a.btn { text-decoration: none; }
 label.inline.stock-q { display: flex; align-items: flex-start; margin-right: 0; padding: 6px 0; }
 label.inline.stock-q input { margin-top: 3px; }
 .stock-q .sub { display: block; color: var(--on-surface-variant); font-size: .8125rem; }
+
+/* Familia > Inteligencia artificial: una key por proveedor */
+label[hidden] { display: none; }
+form.ai-key { padding-bottom: 16px; border-bottom: 1px solid var(--outline-variant); }
+form.ai-key + form[data-form="settings"] { margin-top: 8px; }

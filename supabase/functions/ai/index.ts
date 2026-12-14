@@ -1,8 +1,9 @@
-// Edge Function "ai": todo lo que necesita la API key de Claude pasa por aquí,
-// para que la key nunca llegue al navegador.
+// Edge Function "ai": todo lo que necesita una API key de IA (Claude, Gemini o ChatGPT) pasa
+// por aquí, para que las keys nunca lleguen al navegador.
 //
 // Acciones (POST JSON { action, ... }):
-//   save_api_key   { api_key }                 (solo admin) guarda la key cifrada ("" para borrarla)
+//   save_api_key   { provider, api_key }       (solo admin) guarda cifrada la key de un proveedor
+//                                               (anthropic, google, openai; "" para borrarla)
 //   generate_week  { week_start, instructions, variants, leftovers } genera los platos de la semana
 //                                               (variants: permite platos distintos por miembro;
 //                                               leftovers: lo que sobró de la compra anterior)
@@ -18,9 +19,10 @@
 //   market_login       { id }                   (cualquier miembro de la familia) usuario y contraseña de un
 //                                               supermercado, para que la app Android rellene el formulario
 //                                               de entrada de la web del súper
-//   ai_status                                   si hay key propia y, si no, los usos de prueba del mes
+//   ai_status                                   IA en uso, si tiene key propia y, si no, los usos de prueba del mes
 //
-// Si la familia no tiene key, las acciones de IA usan la clave de prueba
+// La IA que se usa es families.ai_provider con su modelo families.ai_model (se eligen con la
+// función SQL update_family). Si usa Claude y no tiene key, las acciones de IA usan la clave de prueba
 // (secreto ANTHROPIC_API_KEY_DEFAULT) con límite de usos: ver "Clave de prueba" más abajo.
 
 import Anthropic from "npm:@anthropic-ai/sdk@1.7.0";
@@ -32,7 +34,6 @@ const CORS = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
 const SECTIONS = [
   "Frutas y verduras", "Carne", "Pescado", "Lácteos y huevos", "Panadería",
   "Despensa", "Congelados", "Bebidas", "Droguería y limpieza", "Otros",
@@ -96,17 +97,111 @@ async function decrypt(stored: string): Promise<string> {
   return new TextDecoder().decode(pt);
 }
 
-// ---------- Llamada a Claude ----------
+// ---------- Proveedores de IA (Claude, Gemini, ChatGPT) ----------
+//
+// Cada familia puede guardar una key por proveedor (tabla family_ai_keys, cifradas) y elige
+// cuál usar en families.ai_provider + families.ai_model. Todas las acciones piden un JSON con
+// esquema; cada proveedor tiene su forma de pedir "responde con este JSON".
 
-async function claudeJson<T>(
-  apiKey: string, family: Family, prompt: string, schema: Record<string, unknown>,
+type Provider = "anthropic" | "google" | "openai";
+type AiKey = { provider: Provider; key: string };
+
+const PROVIDERS: Record<Provider, { name: string; models: string[]; keyRe: RegExp; keyHelp: string }> = {
+  anthropic: {
+    name: "Claude",
+    models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+    keyRe: /^sk-ant-[A-Za-z0-9_\-]{20,}$/,
+    keyHelp: "Eso no parece una API key de Claude (empieza por sk-ant-)",
+  },
+  google: {
+    name: "Gemini",
+    models: ["gemini-3.8-flash", "gemini-4-argon", "gemini-3.5-flash-lite"],
+    keyRe: /^[A-Za-z0-9_.\-]{30,}$/,
+    keyHelp: "Eso no parece una API key de Gemini (se crea en aistudio.google.com, suele empezar por AIza)",
+  },
+  openai: {
+    name: "ChatGPT",
+    models: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"],
+    keyRe: /^sk-[A-Za-z0-9_\-]{20,}$/,
+    keyHelp: "Eso no parece una API key de OpenAI (empieza por sk-)",
+  },
+};
+const PROVIDER_IDS = Object.keys(PROVIDERS) as Provider[];
+const isProvider = (p: unknown): p is Provider => typeof p === "string" && PROVIDER_IDS.includes(p as Provider);
+// Para compatibilidad con el código de antes (prueba y modelos de Claude)
+const MODELS = PROVIDERS.anthropic.models;
+
+// Modelo a usar: el elegido si es de ese proveedor (o uno escrito a mano que no sea de otro);
+// si no, el primero de la lista del proveedor.
+function modelFor(provider: Provider, model: string): string {
+  const m = String(model ?? "").trim();
+  const def = PROVIDERS[provider].models[0];
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:\-]{1,80}$/.test(m)) return def;
+  if (PROVIDERS[provider].models.includes(m)) return m;
+  const prefixes: Record<Provider, RegExp> = { anthropic: /^claude-/, google: /^(gemini|gemma)-/, openai: /^(gpt-|o\d|chatgpt-)/ };
+  for (const p of PROVIDER_IDS) if (p !== provider && prefixes[p].test(m)) return def;
+  return m;
+}
+
+async function aiJson<T>(
+  ai: AiKey, family: Family, prompt: string, schema: Record<string, unknown>,
   effort: "low" | "medium", maxTokens: number,
 ): Promise<T> {
+  const model = modelFor(ai.provider, family.ai_model);
+  const name = PROVIDERS[ai.provider].name;
+  const text = ai.provider === "anthropic"
+    ? await claudeText(ai.key, model, prompt, schema, effort, maxTokens)
+    : ai.provider === "google"
+    ? await geminiText(ai.key, model, prompt, schema, maxTokens)
+    : await openaiText(ai.key, model, prompt, schema, maxTokens);
+  try {
+    return JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/g, "")) as T;
+  } catch {
+    throw new UserError(`${name} devolvió una respuesta que no se entiende. Inténtalo de nuevo.`, 502);
+  }
+}
+
+// Errores HTTP comunes de Gemini y OpenAI, en castellano
+function httpError(name: string, status: number, msg: string, model: string): UserError {
+  if (status === 401 || (status === 400 && /api[ _-]?key/i.test(msg))) return new UserError(`La API key de ${name} no es válida.`, 400);
+  if (status === 403) return new UserError(`La API key de ${name} no tiene permiso para usar ${model}.`, 400);
+  if (status === 404) return new UserError(`${name} no tiene el modelo "${model}". Elige otro en Familia > Inteligencia artificial.`, 400);
+  if (status === 429) {
+    if (/quota|billing|credit|insufficient/i.test(msg)) return new UserError(`La cuenta de ${name} no tiene saldo o cuota suficiente.`, 400);
+    return new UserError(`Se alcanzó el límite de uso de ${name}. Prueba en un minuto.`, 429);
+  }
+  if (status >= 500) return new UserError(`${name} está fallando ahora mismo. Inténtalo de nuevo.`, 502);
+  return new UserError(`${name} rechazó la petición: ${msg}`, 400);
+}
+
+// fetch con 2 reintentos si el servidor del proveedor falla o está saturado
+async function postJson(name: string, model: string, url: string, headers: Record<string, string>, body: unknown) {
+  for (let attempt = 0; ; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+    } catch {
+      if (attempt < 2) continue;
+      throw new UserError(`No se pudo conectar con ${name}. Inténtalo de nuevo.`, 502);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return data;
+    if ((res.status >= 500 || (res.status === 429 && !/quota|billing/i.test(JSON.stringify(data)))) && attempt < 2) {
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      continue;
+    }
+    throw httpError(name, res.status, String(data?.error?.message ?? res.statusText), model);
+  }
+}
+
+async function claudeText(
+  apiKey: string, model: string, prompt: string, schema: Record<string, unknown>,
+  effort: "low" | "medium", maxTokens: number,
+): Promise<string> {
   const client = new Anthropic({ apiKey, maxRetries: 2 });
-  const model = MODELS.includes(family.ai_model) ? family.ai_model : "claude-opus-5-5";
   // En Opus y Sonnet activamos "fallbacks": si el modelo rechaza la petición por precaución,
-  // la API la reintenta sola con otro modelo. Haiku no lo admite.
-  const withFallback = model !== "claude-haiku-5-5";
+  // la API la reintenta sola con otro modelo. Haiku (y modelos escritos a mano) no.
+  const withFallback = model === "claude-opus-5-5" || model === "claude-sonnet-5-5";
   let response;
   try {
     response = await client.beta.messages.create({
@@ -120,6 +215,7 @@ async function claudeJson<T>(
   } catch (e) {
     if (e instanceof Anthropic.AuthenticationError) throw new UserError("La API key de Claude no es válida.", 400);
     if (e instanceof Anthropic.PermissionDeniedError) throw new UserError("La API key de Claude no tiene permiso para este modelo.", 400);
+    if (e instanceof Anthropic.NotFoundError) throw new UserError(`Claude no tiene el modelo "${model}". Elige otro en Familia > Inteligencia artificial.`, 400);
     if (e instanceof Anthropic.RateLimitError) throw new UserError("Se alcanzó el límite de uso de Claude. Prueba en un minuto.", 429);
     if (e instanceof Anthropic.BadRequestError) {
       const msg = String(e.message);
@@ -136,15 +232,73 @@ async function claudeJson<T>(
   if (response.stop_reason === "max_tokens") {
     throw new UserError("La respuesta de Claude se cortó por longitud. Inténtalo de nuevo.", 502);
   }
-  const text = response.content
+  return response.content
     .filter((b): b is Anthropic.Beta.Messages.BetaTextBlock => b.type === "text")
     .map((b) => b.text)
     .join("");
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new UserError("Claude devolvió una respuesta que no se entiende. Inténtalo de nuevo.", 502);
+}
+
+// Gemini (API de Google AI Studio): generateContent con salida JSON según esquema
+async function geminiText(
+  apiKey: string, model: string, prompt: string, schema: Record<string, unknown>, maxTokens: number,
+): Promise<string> {
+  const data = await postJson(
+    "Gemini", model,
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    { "x-goog-api-key": apiKey },
+    {
+      systemInstruction: { parts: [{ text: SYSTEM }] },
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseJsonSchema: schema,
+        // En Gemini el razonamiento interno cuenta dentro de este límite: damos margen
+        maxOutputTokens: maxTokens * 2,
+      },
+    },
+  );
+  if (data?.promptFeedback?.blockReason) {
+    throw new UserError("Gemini no ha querido generar esta respuesta. Prueba a cambiar las indicaciones.", 422);
   }
+  const cand = data?.candidates?.[0];
+  const reason = String(cand?.finishReason ?? "");
+  if (reason === "MAX_TOKENS") throw new UserError("La respuesta de Gemini se cortó por longitud. Inténtalo de nuevo.", 502);
+  if (reason && reason !== "STOP") {
+    throw new UserError("Gemini no ha querido generar esta respuesta. Prueba a cambiar las indicaciones.", 422);
+  }
+  const text = (cand?.content?.parts ?? [])
+    .filter((p: { text?: string; thought?: boolean }) => typeof p.text === "string" && !p.thought)
+    .map((p: { text: string }) => p.text).join("");
+  if (!text) throw new UserError("Gemini no devolvió nada. Inténtalo de nuevo.", 502);
+  return text;
+}
+
+// ChatGPT (API de OpenAI): Chat Completions con Structured Outputs (json_schema estricto)
+async function openaiText(
+  apiKey: string, model: string, prompt: string, schema: Record<string, unknown>, maxTokens: number,
+): Promise<string> {
+  const data = await postJson(
+    "ChatGPT", model, "https://api.openai.com/v1/chat/completions",
+    { Authorization: `Bearer ${apiKey}` },
+    {
+      model,
+      messages: [{ role: "system", content: SYSTEM }, { role: "user", content: prompt }],
+      response_format: { type: "json_schema", json_schema: { name: "respuesta", strict: true, schema } },
+      // El razonamiento interno cuenta dentro de este límite: damos margen
+      max_completion_tokens: maxTokens * 2,
+    },
+  );
+  const choice = data?.choices?.[0];
+  if (choice?.message?.refusal) {
+    throw new UserError("ChatGPT no ha querido generar esta respuesta. Prueba a cambiar las indicaciones.", 422);
+  }
+  if (choice?.finish_reason === "length") throw new UserError("La respuesta de ChatGPT se cortó por longitud. Inténtalo de nuevo.", 502);
+  if (choice?.finish_reason === "content_filter") {
+    throw new UserError("ChatGPT no ha querido generar esta respuesta. Prueba a cambiar las indicaciones.", 422);
+  }
+  const text = String(choice?.message?.content ?? "");
+  if (!text) throw new UserError("ChatGPT no devolvió nada. Inténtalo de nuevo.", 502);
+  return text;
 }
 
 // ---------- Contexto de la familia ----------
@@ -303,7 +457,7 @@ function mondayOf(dateStr: unknown): string {
 
 // ---------- Acciones ----------
 
-async function generateWeek(db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
+async function generateWeek(db: SupabaseClient, family: Family, ai: AiKey, body: Record<string, unknown>) {
   const week = mondayOf(body.week_start);
   const instructions = String(body.instructions ?? "").trim().slice(0, 2000);
   const leftovers = (Array.isArray(body.leftovers) ? body.leftovers : [])
@@ -402,7 +556,7 @@ async function generateWeek(db: SupabaseClient, family: Family, apiKey: string, 
     days: { day: number; meals: { meal: string; dish: string; notes: string; variants?: VariantOut[] }[] }[];
   };
   const idByLabel = new Map(ctx.members.map((m) => [m.label, m.id]));
-  const out = await claudeJson<WeekOut>(apiKey, family, prompt, schema, "medium", 16000);
+  const out = await aiJson<WeekOut>(ai, family, prompt, schema, "medium", 16000);
 
   const rows: Record<string, unknown>[] = [];
   const seen = new Set<string>();
@@ -435,7 +589,7 @@ async function generateWeek(db: SupabaseClient, family: Family, apiKey: string, 
       rows.push(...extra);
     }
   }
-  if (!rows.length) throw new UserError("Claude no devolvió ningún plato. Inténtalo de nuevo.", 502);
+  if (!rows.length) throw new UserError("La IA no devolvió ningún plato. Inténtalo de nuevo.", 502);
   const del = await db.from("menu_items").delete().eq("family_id", family.id).eq("week_start", week);
   if (del.error) throw del.error;
   const ins = await db.from("menu_items").insert(rows);
@@ -443,7 +597,7 @@ async function generateWeek(db: SupabaseClient, family: Family, apiKey: string, 
   return { ok: true, count: rows.length };
 }
 
-async function fillIngredients(db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
+async function fillIngredients(db: SupabaseClient, family: Family, ai: AiKey, body: Record<string, unknown>) {
   const week = mondayOf(body.week_start);
   const { data: weekRows, error } = await db
     .from("menu_items").select("id, day, meal, dish, notes, ingredients, members")
@@ -490,8 +644,8 @@ async function fillIngredients(db: SupabaseClient, family: Family, apiKey: strin
     required: ["dishes"],
     additionalProperties: false,
   };
-  const out = await claudeJson<{ dishes: { id: number; ingredients: unknown; recipe: unknown }[] }>(
-    apiKey, family, prompt, schema, "low", 20000,
+  const out = await aiJson<{ dishes: { id: number; ingredients: unknown; recipe: unknown }[] }>(
+    ai, family, prompt, schema, "low", 20000,
   );
   const byId = new Map(out.dishes.map((d) => [Number(d.id), d]));
   for (const p of pending) {
@@ -508,7 +662,7 @@ async function fillIngredients(db: SupabaseClient, family: Family, apiKey: strin
   return { ok: true, remaining: count ?? 0 };
 }
 
-async function regenerate(db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
+async function regenerate(db: SupabaseClient, family: Family, ai: AiKey, body: Record<string, unknown>) {
   const { data: item, error } = await db.from("menu_items").select("*").eq("id", Number(body.item_id)).maybeSingle();
   if (error) throw error;
   if (!item) throw new UserError("Plato no encontrado", 404);
@@ -552,8 +706,8 @@ async function regenerate(db: SupabaseClient, family: Family, apiKey: string, bo
     required: ["dish", "notes", "ingredients", "recipe"],
     additionalProperties: false,
   };
-  const out = await claudeJson<{ dish: string; notes: string; ingredients: unknown; recipe: unknown }>(
-    apiKey, family, prompt, schema, "low", 10000,
+  const out = await aiJson<{ dish: string; notes: string; ingredients: unknown; recipe: unknown }>(
+    ai, family, prompt, schema, "low", 10000,
   );
   const up = await db.from("menu_items").update({
     dish: String(out.dish).slice(0, 200), notes: String(out.notes ?? "").slice(0, 500),
@@ -565,7 +719,7 @@ async function regenerate(db: SupabaseClient, family: Family, apiKey: string, bo
 
 // Receta de un plato que ya tiene sus ingredientes (platos de antes de que hubiera recetas):
 // se escribe con esos ingredientes para que cuadre con lo que se ha comprado
-async function writeRecipe(db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
+async function writeRecipe(db: SupabaseClient, family: Family, ai: AiKey, body: Record<string, unknown>) {
   const { data: item, error } = await db.from("menu_items").select("*").eq("id", Number(body.item_id)).maybeSingle();
   if (error) throw error;
   if (!item || item.family_id !== family.id) throw new UserError("Plato no encontrado", 404);
@@ -584,18 +738,18 @@ async function writeRecipe(db: SupabaseClient, family: Family, apiKey: string, b
     `Escribe la receta de "${item.dish}"${item.notes ? ` (${item.notes})` : ""} para ${servings} ` +
     `${servings === 1 ? "ración" : "raciones"}${who}.\n` + RECIPE_RULES + "\n\nIngredientes comprados:\n" +
     ingredients.map((i) => `- ${i.name}${i.quantity ? ` (${i.quantity})` : ""}`).join("\n");
-  const out = await claudeJson<{ recipe: unknown }>(apiKey, family, prompt, {
+  const out = await aiJson<{ recipe: unknown }>(ai, family, prompt, {
     type: "object", properties: { recipe: recipeSchema }, required: ["recipe"], additionalProperties: false,
   }, "low", 6000);
   const recipe = cleanRecipe(out.recipe);
-  if (!recipe) throw new UserError("Claude no devolvió la receta. Inténtalo de nuevo.", 502);
+  if (!recipe) throw new UserError("La IA no devolvió la receta. Inténtalo de nuevo.", 502);
   const up = await db.from("menu_items").update({ recipe }).eq("id", item.id);
   checkRecipeColumn(up.error);
   return { ok: true, recipe };
 }
 
 // Repaso final de la lista: Claude dice qué nombres son el mismo producto y la app suma las cantidades
-async function mergeList(family: Family, apiKey: string, body: Record<string, unknown>) {
+async function mergeList(family: Family, ai: AiKey, body: Record<string, unknown>) {
   const names = (Array.isArray(body.names) ? body.names : [])
     .map((n) => String(n ?? "").trim().slice(0, 150)).filter(Boolean).slice(0, 300);
   if (names.length < 2) return { ok: true, groups: [] };
@@ -623,8 +777,8 @@ async function mergeList(family: Family, apiKey: string, body: Record<string, un
     required: ["groups"],
     additionalProperties: false,
   };
-  const out = await claudeJson<{ groups: { name: string; items: number[] }[] }>(
-    apiKey, family, prompt, schema, "low", 8000,
+  const out = await aiJson<{ groups: { name: string; items: number[] }[] }>(
+    ai, family, prompt, schema, "low", 8000,
   );
   const seen = new Set<number>();
   const groups = (out.groups ?? []).map((g) => ({
@@ -758,25 +912,82 @@ function trialConfig(): Trial | null {
   };
 }
 
-// Para que la app sepa si puede usar la IA y cuántos usos de prueba quedan
-async function aiStatus(admin: SupabaseClient, familyId: string) {
-  const { data: secret } = await admin.from("family_secrets").select("family_id").eq("family_id", familyId).maybeSingle();
+// Keys guardadas de la familia (descifradas solo cuando hace falta)
+async function familyKeys(admin: SupabaseClient, familyId: string) {
+  const { data, error } = await admin.from("family_ai_keys").select("provider, api_key_enc").eq("family_id", familyId);
+  if (error) {
+    console.error(error);
+    throw new UserError("Falta ejecutar la migración 0011_ai_providers.sql en Supabase (mira el README).", 500);
+  }
+  return (data ?? []).filter((r) => isProvider(r.provider)) as { provider: Provider; api_key_enc: string }[];
+}
+
+function activeProvider(family: { ai_provider?: string }): Provider {
+  return isProvider(family.ai_provider) ? family.ai_provider : "anthropic";
+}
+
+// Para que la app sepa si puede usar la IA y cuántos usos de prueba quedan.
+// La prueba (clave de Claude por defecto) solo vale si se usa Claude y la familia no tiene su key.
+async function aiStatus(admin: SupabaseClient, family: Family & { ai_provider?: string }) {
+  const keys = await familyKeys(admin, family.id);
+  const provider = activeProvider(family);
+  const own = keys.some((k) => k.provider === provider);
   const trial = trialConfig();
-  if (secret || !trial) return { own_key: !!secret, trial: null };
+  const base = { provider, own_key: own, providers: keys.map((k) => k.provider), model: modelFor(provider, family.ai_model) };
+  if (own || !trial || provider !== "anthropic") return { ...base, trial: null };
   const month = new Date().toISOString().slice(0, 7) + "-01";
-  const { data: row } = await admin.from("ai_trial_usage").select("calls").eq("family_id", familyId).eq("month", month).maybeSingle();
-  return { own_key: false, trial: { used: row?.calls ?? 0, limit: trial.familyLimit, until: trial.until || null } };
+  const { data: row } = await admin.from("ai_trial_usage").select("calls").eq("family_id", family.id).eq("month", month).maybeSingle();
+  return { ...base, trial: { used: row?.calls ?? 0, limit: trial.familyLimit, until: trial.until || null } };
+}
+
+// Guarda (o borra, con api_key "") la key de un proveedor. Si la familia estaba usando un
+// proveedor sin key, pasa a usar este; si borra la key del que usa, pasa a otro que tenga key.
+async function saveApiKey(admin: SupabaseClient, family: Family & { ai_provider?: string; ai_key_hints?: Record<string, string> }, body: Record<string, unknown>) {
+  const provider: Provider = body.provider === undefined ? "anthropic" : (body.provider as Provider);
+  if (!isProvider(provider)) throw new UserError("Proveedor de IA desconocido");
+  const key = String(body.api_key ?? "").trim();
+  const keys = await familyKeys(admin, family.id);
+  const hints: Record<string, string> = { ...(family.ai_key_hints ?? {}) };
+  const active = activeProvider(family);
+  const update: Record<string, unknown> = {};
+  if (!key) {
+    const del = await admin.from("family_ai_keys").delete().eq("family_id", family.id).eq("provider", provider);
+    if (del.error) throw del.error;
+    delete hints[provider];
+    const other = keys.find((k) => k.provider !== provider);
+    if (provider === active && other) {
+      update.ai_provider = other.provider;
+      update.ai_model = PROVIDERS[other.provider].models[0];
+    }
+  } else {
+    if (!PROVIDERS[provider].keyRe.test(key)) throw new UserError(PROVIDERS[provider].keyHelp);
+    const up = await admin.from("family_ai_keys").upsert({
+      family_id: family.id, provider, api_key_enc: await encrypt(key), updated_at: new Date().toISOString(),
+    });
+    if (up.error) throw up.error;
+    hints[provider] = `${key.slice(0, provider === "anthropic" ? 10 : 6)}…${key.slice(-4)}`;
+    if (provider !== active && !keys.some((k) => k.provider === active)) {
+      update.ai_provider = provider;
+      update.ai_model = PROVIDERS[provider].models[0];
+    }
+  }
+  update.ai_key_hints = hints;
+  // Pista antigua (solo Claude), para versiones viejas de la app que aún estén en caché
+  if (provider === "anthropic") update.api_key_hint = hints.anthropic ?? null;
+  const fu = await admin.from("families").update(update).eq("id", family.id);
+  if (fu.error) throw fu.error;
+  return { ok: true, hints, provider: (update.ai_provider as Provider) ?? active };
 }
 
 const AI_ACTIONS = ["generate_week", "ingredients", "regenerate", "recipe", "merge_list"];
 
-function runAction(action: string, db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
+function runAction(action: string, db: SupabaseClient, family: Family, ai: AiKey, body: Record<string, unknown>) {
   switch (action) {
-    case "generate_week": return generateWeek(db, family, apiKey, body);
-    case "ingredients": return fillIngredients(db, family, apiKey, body);
-    case "regenerate": return regenerate(db, family, apiKey, body);
-    case "recipe": return writeRecipe(db, family, apiKey, body);
-    case "merge_list": return mergeList(family, apiKey, body);
+    case "generate_week": return generateWeek(db, family, ai, body);
+    case "ingredients": return fillIngredients(db, family, ai, body);
+    case "regenerate": return regenerate(db, family, ai, body);
+    case "recipe": return writeRecipe(db, family, ai, body);
+    case "merge_list": return mergeList(family, ai, body);
     default: throw new UserError("Acción desconocida", 404);
   }
 }
@@ -809,21 +1020,8 @@ Deno.serve(async (req) => {
     const action = String(body.action ?? "");
 
     if (action === "save_api_key") {
-      if (profile.role !== "admin") throw new UserError("Solo el administrador puede cambiar la API key", 403);
-      const key = String(body.api_key ?? "").trim();
-      if (!key) {
-        await admin.from("family_secrets").delete().eq("family_id", family.id);
-        await admin.from("families").update({ api_key_hint: null }).eq("id", family.id);
-        return json({ ok: true, hint: null });
-      }
-      if (!/^sk-ant-[A-Za-z0-9_\-]{20,}$/.test(key)) throw new UserError("Eso no parece una API key de Claude (empieza por sk-ant-)");
-      const hint = `${key.slice(0, 10)}…${key.slice(-4)}`;
-      const up = await admin.from("family_secrets").upsert({
-        family_id: family.id, api_key_enc: await encrypt(key), updated_at: new Date().toISOString(),
-      });
-      if (up.error) throw up.error;
-      await admin.from("families").update({ api_key_hint: hint }).eq("id", family.id);
-      return json({ ok: true, hint });
+      if (profile.role !== "admin") throw new UserError("Solo el administrador puede cambiar las API keys", 403);
+      return json(await saveApiKey(admin, family, body));
     }
 
     if (action === "save_supermarket" || action === "delete_supermarket") {
@@ -833,23 +1031,28 @@ Deno.serve(async (req) => {
 
     if (action === "market_login") return json(await marketLogin(admin, family.id, body));
 
-    if (action === "ai_status") return json(await aiStatus(admin, family.id));
+    if (action === "ai_status") return json(await aiStatus(admin, family));
     if (!AI_ACTIONS.includes(action)) throw new UserError("Acción desconocida", 404);
 
-    const { data: secret } = await admin.from("family_secrets").select("api_key_enc").eq("family_id", family.id).maybeSingle();
+    const provider = activeProvider(family);
+    const pname = PROVIDERS[provider].name;
+    const secret = (await familyKeys(admin, family.id)).find((k) => k.provider === provider);
     if (secret) {
-      let apiKey: string;
+      let key: string;
       try {
-        apiKey = await decrypt(secret.api_key_enc);
+        key = await decrypt(secret.api_key_enc);
       } catch {
-        throw new UserError("No se pudo descifrar la API key. Vuelve a guardarla en Familia.", 409);
+        throw new UserError(`No se pudo descifrar la API key de ${pname}. Vuelve a guardarla en Familia.`, 409);
       }
-      return json(await runAction(action, db, family, apiKey, body));
+      return json(await runAction(action, db, family, { provider, key }, body));
+    }
+    if (provider !== "anthropic") {
+      throw new UserError(`Falta la API key de ${pname}. Añádela en Familia > Inteligencia artificial o elige otra IA.`, 409);
     }
 
     // Sin clave propia: clave de prueba, con límite de usos
     const trial = trialConfig();
-    if (!trial) throw new UserError("Falta la API key de Claude. Añádela en Familia > Inteligencia artificial.", 409);
+    if (!trial) throw new UserError("Falta la API key de la IA (Claude, Gemini o ChatGPT). Añádela en Familia > Inteligencia artificial.", 409);
     const { data: used, error: rpcError } = await admin.rpc("reserve_ai_trial_call", {
       fid: family.id, family_limit: trial.familyLimit, global_limit: trial.globalLimit,
     });
@@ -860,16 +1063,19 @@ Deno.serve(async (req) => {
     if (used === -1) {
       throw new UserError(
         `Habéis usado los ${trial.familyLimit} usos de IA de prueba de este mes. ` +
-          "Para seguir, añadid vuestra API key de Claude en Familia > Inteligencia artificial.", 429,
+          "Para seguir, añadid vuestra API key (Claude, Gemini o ChatGPT) en Familia > Inteligencia artificial.", 429,
       );
     }
     if (used === -2) {
       throw new UserError(
-        "La IA de prueba ha llegado a su límite este mes. Añadid vuestra API key de Claude en Familia > Inteligencia artificial.", 429,
+        "La IA de prueba ha llegado a su límite este mes. Añadid vuestra API key (Claude, Gemini o ChatGPT) en Familia > Inteligencia artificial.", 429,
       );
     }
     try {
-      const out = await runAction(action, db, { ...family, ai_model: trial.model || family.ai_model }, trial.key, body);
+      const out = await runAction(
+        action, db, { ...family, ai_model: trial.model || modelFor("anthropic", family.ai_model) },
+        { provider: "anthropic", key: trial.key }, body,
+      );
       return json({ ...out, trial: { used, limit: trial.familyLimit } });
     } catch (e) {
       await admin.rpc("refund_ai_trial_call", { fid: family.id });

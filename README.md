@@ -4,7 +4,7 @@
 
 - **Familias**: cada persona tiene su cuenta; una crea la familia y comparte un enlace o código de invitación. Todos ven y editan lo mismo, y los cambios aparecen al instante en los demás móviles.
 - **Gustos**: cada miembro apunta lo que le gusta, lo que no y sus alergias (también se pueden apuntar las de otro miembro, p. ej. los niños).
-- **Menú con IA (Claude)**: genera la semana teniendo en cuenta los gustos de todos y los *tips* de la familia («pescado 2 veces», «cenas ligeras»…). Cada plato se puede editar a mano o cambiar por otra idea de la IA.
+- **Menú con IA (Claude, Gemini o ChatGPT, la que elija la familia)**: genera la semana teniendo en cuenta los gustos de todos y los *tips* de la familia («pescado 2 veces», «cenas ligeras»…). Cada plato se puede editar a mano o cambiar por otra idea de la IA.
 - **Lista de la compra**: se crea desde el menú, sumando ingredientes repetidos y agrupada por secciones del súper. Todos pueden añadir, marcar y borrar.
 - **Supermercados**: en *Familia → Supermercados* el administrador guarda la web de cada súper (Dia, Mercadona…), el usuario y la contraseña, y marca cuál es el principal. Los usará el agente de compra.
 
@@ -16,10 +16,10 @@ Al añadir un supermercado se elige de una lista ya preparada (Dia, Mercadona, C
 |---|---|---|
 | La app (HTML + CSS + JavaScript, sin compilar nada) | GitHub Pages, en `https://yeschef.teenidol.es` | Gratis |
 | Cuentas, base de datos y tiempo real | [Supabase](https://supabase.com) | Gratis (plan Free) |
-| Llamadas a la IA | Una *Edge Function* de Supabase (`supabase/functions/ai`) | Gratis en Supabase; Claude se paga aparte con tu API key (unos céntimos por menú) |
+| Llamadas a la IA | Una *Edge Function* de Supabase (`supabase/functions/ai`) | Gratis en Supabase; la IA (Claude, Gemini o ChatGPT) se paga aparte con tu API key (unos céntimos por menú) |
 | App Android con la compra en Dia | `android-app/` (Capacitor), compilada por GitHub Actions | Gratis |
 
-La **API key de Claude** y las **contraseñas de los supermercados** se guardan cifradas (AES-GCM) en tablas que el navegador no puede leer. Solo el servidor (la Edge Function y, más adelante, el agente de compra) las puede descifrar, así que una vez guardadas nunca vuelven al móvil de nadie, ni siquiera al del administrador. Cada familia solo puede ver sus propios datos gracias a las reglas de seguridad (RLS) de la base de datos.
+Las **API keys de IA** y las **contraseñas de los supermercados** se guardan cifradas (AES-GCM) en tablas que el navegador no puede leer. Solo el servidor (la Edge Function y, más adelante, el agente de compra) las puede descifrar, así que una vez guardadas nunca vuelven al móvil de nadie, ni siquiera al del administrador. Cada familia solo puede ver sus propios datos gracias a las reglas de seguridad (RLS) de la base de datos.
 
 ```
 index.html, styles.css, js/          la app
@@ -35,12 +35,13 @@ supabase/migrations/0007_members_without_account.sql  miembros sin cuenta (hijos
 supabase/migrations/0008_double_portion.sql          ración doble para quien come más de lo normal
 supabase/migrations/0010_purchase_history.sql        historial de la compra y lo que queda en casa
 supabase/migrations/0009_recipes.sql                 receta de cada plato del menú
+supabase/migrations/0011_ai_providers.sql            varias IA por familia (Claude, Gemini, ChatGPT)
 js/dia.js, js/dia-run.js             asistente de compra (elige productos y llena el carrito)
 js/markets.js, js/adapters.js        supermercados preparados y lo propio de cada uno (Dia, Mercadona, Carrefour)
 dia.html, js/dia-popup.js, js/dia-bookmarklet.js  botón de la barra de marcadores (ordenador)
 android-app/                         la app Android (carga la web y abre dia.es por dentro)
 tests/                               pruebas: node --test tests/*.test.mjs
-supabase/functions/ai/index.ts       función que habla con Claude
+supabase/functions/ai/index.ts       función que habla con la IA (Claude, Gemini o ChatGPT)
 ```
 
 ## Puesta en marcha (unos 15 minutos)
@@ -52,7 +53,7 @@ supabase/functions/ai/index.ts       función que habla con Claude
 3. Haz lo mismo con [`supabase/migrations/0002_grants.sql`](supabase/migrations/0002_grants.sql) (da a la app permiso para usar las tablas; sin él sale *permission denied for table profiles*).
 4. Y con [`supabase/migrations/0003_supermarkets.sql`](supabase/migrations/0003_supermarkets.sql) (crea los supermercados de la familia).
 5. Y con [`supabase/migrations/0004_menu_variants.sql`](supabase/migrations/0004_menu_variants.sql) (permite platos distintos para cada miembro).
-6. Y con el resto de archivos de `supabase/migrations/`, en orden (0005, 0006, 0007, 0008…). El 0007 permite añadir miembros sin cuenta, como los hijos, y el 0008 marcar a quien come el doble. El 0009 guarda la receta de cada plato.
+6. Y con el resto de archivos de `supabase/migrations/`, en orden (0005, 0006, 0007, 0008…). El 0007 permite añadir miembros sin cuenta, como los hijos, y el 0008 marcar a quien come el doble. El 0009 guarda la receta de cada plato y el 0011 permite elegir entre varias IA.
 
 ### 2. Configurar el inicio de sesión
 
@@ -69,7 +70,7 @@ Opcional: en **Authentication → Sign In / Providers → Email** puedes desacti
    ```js
    [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, "0")).join("")
    ```
-2. En Supabase, ve a **Edge Functions → Secrets** y añade un secreto llamado `APP_ENCRYPTION_KEY` con ese valor. Guárdalo también en un sitio seguro: si lo pierdes o lo cambias, solo habrá que volver a escribir la API key de Claude en la app.
+2. En Supabase, ve a **Edge Functions → Secrets** y añade un secreto llamado `APP_ENCRYPTION_KEY` con ese valor. Guárdalo también en un sitio seguro: si lo pierdes o lo cambias, solo habrá que volver a escribir las API keys de IA en la app.
 3. Ve a **Edge Functions → Deploy a new function → Via Editor**, llámala exactamente `ai`, borra el código de ejemplo, pega el de [`supabase/functions/ai/index.ts`](supabase/functions/ai/index.ts) y pulsa **Deploy**.
 
    (Alternativa con terminal: `npx supabase login`, `npx supabase link --project-ref TU_REF` y `npx supabase functions deploy ai`.)
@@ -85,7 +86,7 @@ window.MENUS_CONFIG = {
 };
 ```
 
-Esta clave está pensada para ir en el navegador, no pasa nada por subirla a GitHub. **Nunca** pongas ahí la `service_role` / *secret key* ni la API key de Claude.
+Esta clave está pensada para ir en el navegador, no pasa nada por subirla a GitHub. **Nunca** pongas ahí la `service_role` / *secret key* ni ninguna API key de IA.
 
 ### 5. Publicarla en GitHub Pages
 
@@ -103,7 +104,7 @@ Esta clave está pensada para ir en el navegador, no pasa nada por subirla a Git
 ### 6. Primer uso
 
 1. Abre la web, crea tu cuenta y pulsa **Crear familia**.
-2. En **Familia → Inteligencia artificial**, pega tu API key de Claude (se consigue en [console.anthropic.com](https://console.anthropic.com) → *API Keys*; hay que tener saldo en la cuenta).
+2. En **Familia → Inteligencia artificial**, pega la API key de la IA que quieras usar: Claude ([console.anthropic.com](https://console.anthropic.com) → *API Keys*), Gemini ([aistudio.google.com](https://aistudio.google.com/apikey) → *Get API key*) o ChatGPT ([platform.openai.com](https://platform.openai.com/api-keys) → *API keys*). Claude y ChatGPT necesitan saldo en la cuenta; Gemini tiene un nivel gratis con límites.
 3. Comparte el enlace de invitación con tu familia.
 4. Cada uno rellena sus **Gustos**, y en **Menú** pulsa **Generar semana con IA**.
 
@@ -191,7 +192,24 @@ Copia la carpeta a `C:\wamp64\www\menus-app`, rellena `config.js` y abre `http:/
 
 ## Modelos de IA
 
-Por defecto usa **Claude Opus 5.5**. El administrador de la familia puede cambiar a **Sonnet 5.5** o **Haiku 5.5** (más baratos) en *Familia → Inteligencia artificial*. La generación va en dos pasos para no superar el tiempo máximo de la función: primero los platos de la semana y después los ingredientes en tandas pequeñas.
+Cada familia elige qué IA usa y puede tener guardadas varias keys a la vez (por ejemplo una de Claude y otra de Gemini) para cambiar cuando quiera, en *Familia → Inteligencia artificial*:
+
+| IA | Modelos en la lista (el primero es el recomendado) | Dónde se saca la key |
+|---|---|---|
+| **Claude** (Anthropic) | Opus 5.5, Sonnet 5.5, Haiku 5.5 | [console.anthropic.com](https://console.anthropic.com/settings/keys) |
+| **Gemini** (Google) | 3.8 Flash, 4 Argon, 3.5 Flash-Lite | [aistudio.google.com](https://aistudio.google.com/apikey) |
+| **ChatGPT** (OpenAI) | GPT-6.2 Sol, GPT-6.3 Astra, GPT-6 Luna | [platform.openai.com](https://platform.openai.com/api-keys) |
+
+- En **IA que se usa** se elige el proveedor y en **Modelo** uno de la lista, o **Otro modelo** para escribir el nombre de uno que salga nuevo sin esperar a actualizar la app.
+- Al guardar la primera key de una IA, si la que estaba elegida no tenía key, pasa a usarse la nueva. Si se borra la key de la IA en uso y hay otra guardada, se pasa a esa.
+- La IA de prueba (clave por defecto, ver arriba) es de Claude: solo se usa si la familia tiene elegido Claude y no ha puesto su key.
+- Las keys van cifradas en la tabla `family_ai_keys`, que el navegador no puede leer; la app solo ve una pista (`sk-ant-api…abcd`).
+
+Para añadir otro proveedor hay que tocar `PROVIDERS` y una función `…Text` en `supabase/functions/ai/index.ts`, `AI_PROVIDERS` en `js/app.js` y la lista de proveedores de la migración.
+
+La generación va en dos pasos para no superar el tiempo máximo de la función: primero los platos de la semana y después los ingredientes en tandas pequeñas.
+
+**Para activarlo** hay que ejecutar [`supabase/migrations/0011_ai_providers.sql`](supabase/migrations/0011_ai_providers.sql) en **SQL Editor** (copia la key de Claude que ya tuvieseis, no hay que volver a escribirla) y volver a desplegar la función `ai`.
 
 ## Cosas a saber
 
