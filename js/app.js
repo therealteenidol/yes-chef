@@ -1,6 +1,6 @@
 // Yes Chef: app (sin compilación, JavaScript moderno del navegador)
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm";
-import { aggregateIngredients, productKey } from "./shopping.js";
+import { aggregateIngredients, productKey, isFresh, latestByProduct, stockQuestions } from "./shopping.js";
 import { MARKETS, marketFor } from "./markets.js";
 import { isAndroidApp, shopInDia, APK_URL, applyResults, linesFrom, resultsHtml, bookmarkletHref, pickedAlternatives } from "./dia-run.js";
 
@@ -377,15 +377,56 @@ async function invalidateCommon(day, meal) {
   if (common) check(await sb.from("menu_items").update({ ingredients: null }).eq("id", common.id));
 }
 
-function generateModal() {
+// ---------- Compra anterior ----------
+// Historial de lo comprado (lo apunta la base de datos al marcar en la lista). Sin la migración 0010 → vacío.
+async function loadHistory(days = 60) {
+  const since = new Date(Date.now() - days * 864e5).toISOString();
+  const { data, error } = await sb.from("purchase_history").select("name, quantity, section, bought_at")
+    .eq("family_id", S.family.id).gte("bought_at", since).order("bought_at", { ascending: false }).limit(400);
+  if (error) { console.warn("Sin historial de compras (¿falta la migración 0010?)", error.message); return []; }
+  return data;
+}
+// Lo que dijisteis que os quedaba en casa al crear el menú de esa semana
+async function loadPantry(week) {
+  const { data, error } = await sb.from("week_pantry").select("items")
+    .eq("family_id", S.family.id).eq("week_start", week).maybeSingle();
+  if (error) { console.warn("Sin despensa de la semana", error.message); return []; }
+  return data?.items || [];
+}
+async function savePantry(week, items) {
+  const { error } = await sb.from("week_pantry")
+    .upsert({ family_id: S.family.id, week_start: week, items, updated_at: new Date().toISOString() });
+  if (error) console.warn("No se pudo guardar lo que queda en casa", error.message);
+}
+const dayLabel = (iso) => new Date(iso).toLocaleDateString("es-ES", { weekday: "short", day: "numeric", month: "short" });
+
+// Lo fresco de la última compra (últimos 10 días) que puede haber sobrado
+function leftoverCandidates(history) {
+  const since = Date.now() - 10 * 864e5;
+  return latestByProduct(history.filter((h) => new Date(h.bought_at).getTime() >= since))
+    .filter((h) => isFresh(h.name, h.section)).slice(0, 24);
+}
+
+async function generateModal() {
   const last = localStorage.getItem("lastInstructions") || "";
+  const [history, pantry] = await Promise.all([loadHistory(14), loadPantry(S.week)]);
+  const cands = leftoverCandidates(history);
+  const had = new Set(pantry.map(productKey));
+  const extra = pantry.filter((p) => !cands.some((c) => productKey(c.name) === productKey(p)));
+  const leftoversHtml = `<fieldset class="leftovers"><legend>¿Os queda algo de la semana pasada?</legend>
+      ${cands.length ? `<p class="muted small">De la última compra. Marca lo que siga en la nevera y la IA lo usará en los primeros días.</p>
+      <div class="member-picks">${cands.map((c) => `<label class="inline"><input type="checkbox" name="leftover" value="${esc(c.name)}" ${had.has(productKey(c.name)) ? "checked" : ""}> ${esc(c.name)}</label>`).join("")}</div>` : ""}
+      <label>${cands.length ? "Otras cosas que tengáis" : "Cosas que tengáis en casa para aprovechar"} (opcional)
+        <input name="leftover_other" value="${esc(extra.join(", "))}" maxlength="500" placeholder="P. ej. medio pollo, calabacín, nata"></label>
+    </fieldset>`;
   openModal(`<form data-form="generate" class="stack">
     <h2>Generar la semana</h2>
     <p class="muted small">Se tendrán en cuenta los gustos y alergias de todos y los tips de la familia${S.family.tips ? "" : " (puedes añadir tips en Familia)"}.</p>
     ${S.members.length > 1 ? `<label class="inline"><input type="checkbox" name="variants" ${localStorage.getItem("noVariants") ? "" : "checked"}> Permitir platos distintos para cada uno cuando los gustos no encajen</label>` : ""}
     ${S.menu.length ? `<p class="notice">Se sustituirá el menú actual de esta semana.</p>` : ""}
+    ${leftoversHtml}
     <label>Indicaciones solo para esta semana (opcional)
-      <textarea name="instructions" rows="3" placeholder="P. ej. el jueves cenamos fuera; aprovechar el pollo que sobró">${esc(last)}</textarea></label>
+      <textarea name="instructions" rows="3" placeholder="P. ej. el jueves cenamos fuera; pescado 2 veces">${esc(last)}</textarea></label>
     <div class="row"><button class="btn primary">Generar</button><button type="button" class="btn link" data-act="close">Cancelar</button></div>
   </form>`);
 }
@@ -432,7 +473,38 @@ async function menuToShop() {
       render();
     }
   }
+  // Compra anterior: ¿queda de lo que dura más de una semana? ¿y de lo que dijisteis al crear el menú?
+  const [history, pantry] = await Promise.all([loadHistory(60), loadPantry(S.week)]);
+  const questions = stockQuestions(agg, history, pantry);
+  if (questions.length) return stockModal(agg, questions);
   if (!confirm(`Se añadirán ${agg.length} productos a la lista. Lo que vino de un menú anterior y no esté marcado se reemplaza; lo que añadisteis a mano se queda. ¿Seguimos?`)) return;
+  await saveMenuList(agg);
+}
+
+let pendingAgg = null;
+function stockModal(agg, questions) {
+  pendingAgg = agg;
+  const row = (q, i) => `<label class="inline stock-q"><input type="checkbox" name="have" value="${i}" ${q.have ? "checked" : ""}>
+      <span>${esc(q.name)}<small class="sub">${q.have ? `Dijisteis que os quedaba: ${esc(q.leftover)}`
+        : `Comprado el ${esc(dayLabel(q.bought.bought_at))}${q.bought.quantity ? ` (${esc(q.bought.quantity)})` : ""}`}</small></span></label>`;
+  const left = questions.map((q, i) => [q, i]).filter(([q]) => q.have);
+  const durable = questions.map((q, i) => [q, i]).filter(([q]) => !q.have);
+  openModal(`<form data-form="to-shop" class="stack">
+    <h2>Antes de hacer la lista</h2>
+    <p class="muted small">Marca lo que aún tengáis en casa y no se añadirá. Lo demás va a la lista (${agg.length} productos en total).</p>
+    ${durable.length ? `<fieldset><legend>¿Os sigue quedando de la compra anterior?</legend><div class="stock-list">${durable.map(([q, i]) => row(q, i)).join("")}</div></fieldset>` : ""}
+    ${left.length ? `<fieldset><legend>Lo que os quedaba al crear el menú</legend><div class="stock-list">${left.map(([q, i]) => row(q, i)).join("")}</div></fieldset>` : ""}
+    <p class="muted small">Lo que vino de un menú anterior y no esté marcado en la lista se reemplaza; lo que añadisteis a mano se queda.</p>
+    <div class="row"><button class="btn primary">Hacer la lista</button><button type="button" class="btn link" data-act="close">Cancelar</button></div>
+  </form>`);
+  $modal.querySelector("form").dataset.questions = JSON.stringify(questions.map((q) => q.name));
+}
+
+async function saveMenuList(agg) {
+  if (!agg.length) {
+    toast("Ya tenéis todo lo del menú: no hay nada que añadir");
+    return;
+  }
   check(await sb.from("shopping_items").delete().eq("family_id", S.family.id).eq("source", "menu").eq("checked", false));
   check(await sb.from("shopping_items").insert(agg.map((a) => ({
     family_id: S.family.id, name: a.name.slice(0, 150), quantity: a.quantity.slice(0, 80),
@@ -889,7 +961,7 @@ document.addEventListener("click", async (e) => {
         await loadMenu();
         return render();
       }
-      case "generate": return generateModal();
+      case "generate": return await generateModal();
       case "ingredients": return await runIngredients();
       case "recipe": {
         const x = S.menu.find((i) => i.id === id);
@@ -1129,11 +1201,14 @@ document.addEventListener("submit", async (e) => {
           if (variants) localStorage.removeItem("noVariants");
           else localStorage.setItem("noVariants", "1");
         }
+        const leftovers = [...new Set([...fd.getAll("leftover").map(String),
+          ...v("leftover_other").split(/[,;\n]/)].map((x) => x.trim().slice(0, 120)).filter(Boolean))].slice(0, 40);
         closeModal();
+        await savePantry(S.week, leftovers);
         S.aiBusy = "Pensando el menú de la semana… (puede tardar un minuto)";
         render();
         try {
-          await callAI({ action: "generate_week", week_start: S.week, instructions, variants });
+          await callAI({ action: "generate_week", week_start: S.week, instructions, variants, leftovers });
           await loadMenu();
         } finally {
           S.aiBusy = "";
@@ -1141,6 +1216,16 @@ document.addEventListener("submit", async (e) => {
         }
         await runIngredients();
         toast("¡Menú listo! Toca un plato para cambiarlo.");
+        break;
+      }
+      case "to-shop": {
+        const names = JSON.parse(form.dataset.questions || "[]");
+        const skip = new Set(fd.getAll("have").map((i) => names[Number(i)]));
+        const agg = (pendingAgg || []).filter((a) => !skip.has(a.name));
+        pendingAgg = null;
+        closeModal();
+        await saveMenuList(agg);
+        if (skip.size) toast(`Lista actualizada. No se añaden ${skip.size} producto(s) que ya tenéis.`);
         break;
       }
       case "shop-add":

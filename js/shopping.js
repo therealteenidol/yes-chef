@@ -90,3 +90,66 @@ export function aggregateIngredients(list, rename) {
 function bestName(names) {
   return [...names].sort((a, b) => b[1] - a[1] || a[0].length - b[0].length)[0][0];
 }
+
+// ---------- Compra anterior ----------
+
+// ¿Es el mismo producto? Igual clave, o las palabras de uno están todas en el otro
+// ("aceite de oliva" = "aceite de oliva virgen extra", "huevos" = "huevos camperos")
+export function sameProduct(a, b) {
+  const ka = productKey(a).split(" ");
+  const kb = productKey(b).split(" ");
+  const [small, big] = ka.length <= kb.length ? [ka, kb] : [kb, ka];
+  return small.every((w) => big.includes(w));
+}
+
+// Lo que suele durar más de una semana: se pregunta si aún queda antes de volver a comprarlo
+const DURABLE_SECTIONS = new Set(["Despensa", "Bebidas", "Droguería y limpieza", "Congelados"]);
+const DURABLE_WORDS = new Set([
+  "aceite", "vinagre", "sal", "azucar", "harina", "arroz", "pasta", "macarron", "espagueti", "fideo", "lenteja",
+  "garbanzo", "alubia", "judion", "huevo", "ajo", "cebolla", "patata", "pimienta", "pimenton", "oregano", "comino",
+  "laurel", "canela", "perejil", "especia", "caldo", "pastilla", "levadura", "mantequilla", "mostaza", "mayonesa",
+  "ketchup", "soja", "miel", "cafe", "cacao", "leche", "tomate frito", "tomate triturado", "pan rallado",
+  "maicena", "conserva", "atun", "lata", "galleta", "cereal", "chocolate", "nuez", "almendra", "pinon", "pasa",
+  "queso rallado", "queso curado", "parmesano", "colacao", "infusion", "te",
+]);
+export function isDurable(name, section) {
+  if (DURABLE_SECTIONS.has(section)) return true;
+  const key = " " + productKey(name) + " ";
+  const plain = " " + String(name).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "") + " ";
+  for (const w of DURABLE_WORDS) {
+    if (w.includes(" ") ? plain.includes(w) : key.includes(" " + w + " ")) return true;
+  }
+  return false;
+}
+
+// Lo fresco que puede sobrar de una semana para otra (pollo, verdura, yogures…)
+const FRESH_SECTIONS = new Set(["Carne", "Pescado", "Frutas y verduras", "Lácteos y huevos", "Panadería"]);
+export function isFresh(name, section) {
+  return FRESH_SECTIONS.has(section) && !isDurable(name, section);
+}
+
+// Último apunte de cada producto del historial (lista ordenada de más nuevo a más viejo)
+export function latestByProduct(history) {
+  const seen = new Map();
+  for (const h of history) {
+    const k = productKey(h.name);
+    if (!seen.has(k)) seen.set(k, h);
+  }
+  return [...seen.values()];
+}
+
+// Preguntas al pasar el menú a la lista:
+//  - lo que dijisteis que os quedaba al crear el menú de la semana (pantry) → marcado "ya lo tenemos"
+//  - lo duradero que ya se compró (history) → sin marcar, "¿os sigue quedando?"
+export function stockQuestions(agg, history, pantry = []) {
+  const latest = latestByProduct(history);
+  const out = [];
+  for (const a of agg) {
+    const left = pantry.find((p) => sameProduct(p, a.name));
+    if (left) { out.push({ name: a.name, have: true, leftover: left }); continue; }
+    if (!isDurable(a.name, a.section)) continue;
+    const prev = latest.find((h) => sameProduct(h.name, a.name));
+    if (prev) out.push({ name: a.name, have: false, bought: prev });
+  }
+  return out;
+}

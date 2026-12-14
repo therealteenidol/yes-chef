@@ -3,8 +3,9 @@
 //
 // Acciones (POST JSON { action, ... }):
 //   save_api_key   { api_key }                 (solo admin) guarda la key cifrada ("" para borrarla)
-//   generate_week  { week_start, instructions, variants } genera los platos de la semana
-//                                               (variants: permite platos distintos por miembro)
+//   generate_week  { week_start, instructions, variants, leftovers } genera los platos de la semana
+//                                               (variants: permite platos distintos por miembro;
+//                                               leftovers: lo que sobró de la compra anterior)
 //   ingredients    { week_start }               calcula ingredientes de hasta 6 platos pendientes
 //   regenerate     { item_id, hint }            cambia un plato (común o de un miembro) por otro
 //   recipe         { item_id }                  escribe la receta de un plato que ya tiene ingredientes
@@ -305,6 +306,8 @@ function mondayOf(dateStr: unknown): string {
 async function generateWeek(db: SupabaseClient, family: Family, apiKey: string, body: Record<string, unknown>) {
   const week = mondayOf(body.week_start);
   const instructions = String(body.instructions ?? "").trim().slice(0, 2000);
+  const leftovers = (Array.isArray(body.leftovers) ? body.leftovers : [])
+    .map((x) => String(x).trim().slice(0, 120)).filter(Boolean).slice(0, 40);
   const meals = (family.meals ?? []).filter((m) => MEALS.includes(m));
   if (!meals.length) meals.push("comida", "cena");
 
@@ -322,6 +325,13 @@ async function generateWeek(db: SupabaseClient, family: Family, apiKey: string, 
     prompt += "Platos de las últimas semanas (evita repetirlos salvo que se pida):\n- " + recentDishes.join("\n- ") + "\n\n";
   }
   if (instructions) prompt += "Indicaciones para ESTA semana:\n" + instructions + "\n\n";
+  if (leftovers.length) {
+    prompt +=
+      "Les queda en casa de la compra anterior:\n- " + leftovers.join("\n- ") + "\n" +
+      "Aprovéchalo en platos que encajen con los gustos de la familia, poniendo primero (lunes a miércoles) lo fresco " +
+      "que caduca antes (carne, pescado, verdura, lácteos). En la nota de esos platos pon \"aprovecha el/la …\". " +
+      "No fuerces algo que no pegue con nadie.\n\n";
+  }
   prompt +=
     `Planifica el menú de lunes (day 0) a domingo (day 6) con estas comidas cada día: ${meals.join(", ")}. ` +
     'Cumple las indicaciones de frecuencia (por ejemplo "pescado 2 veces" significa exactamente dos platos de pescado en la semana). ' +
