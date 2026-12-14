@@ -322,6 +322,18 @@ function dishModal(day, meal, addVariant = false) {
       ? `<details><summary>Ingredientes (${ing.length})</summary><ul class="ing">${ing.map((i) => `<li>${esc(i.name)} <span class="muted">${esc(i.quantity)}</span></li>`).join("")}</ul></details>`
       : "";
   };
+  // Receta: la IA la escribe junto con los ingredientes; los platos de antes la piden con un botón
+  const recipe = (x) => {
+    const r = x?.recipe;
+    if (!x?.dish || x.ingredients === null) return "";
+    if (r?.steps?.length) {
+      return `<details class="recipe" open><summary>Receta${r.minutes ? ` · ${r.minutes} min` : ""}</summary>
+        <ol class="steps">${r.steps.map((t) => `<li>${esc(t)}</li>`).join("")}</ol></details>`;
+    }
+    return x.ingredients?.length && hasKey
+      ? `<div class="row"><button type="button" class="btn small" data-act="recipe" data-id="${x.id}" ${S.aiBusy ? "disabled" : ""}>Escribir la receta con IA</button></div>`
+      : "";
+  };
   const regen = (x) => x && hasKey ? `<form data-form="regen" class="stack card" data-id="${x.id}">
     <h3>Otra idea con IA</h3>
     <label>¿Qué te apetece? (opcional)<input name="hint" placeholder="P. ej. algo con pollo, más ligero, que no lleve horno"></label>
@@ -342,6 +354,7 @@ function dishModal(day, meal, addVariant = false) {
       ${picks}
       <label>Plato<input name="dish" value="${esc(x?.dish)}" maxlength="200" placeholder="${variant ? "P. ej. la misma receta sin gluten" : "P. ej. Lentejas con verduras"}"></label>
       <label>Nota<input name="notes" value="${esc(x?.notes)}" maxlength="500" placeholder="Opcional"></label>
+      ${recipe(x)}
       ${ingList(x)}
       <div class="row"><button class="btn primary">Guardar</button>
         ${x ? `<button type="button" class="btn danger" data-act="dish-delete" data-id="${x.id}">Quitar</button>` : ""}
@@ -878,6 +891,21 @@ document.addEventListener("click", async (e) => {
       }
       case "generate": return generateModal();
       case "ingredients": return await runIngredients();
+      case "recipe": {
+        const x = S.menu.find((i) => i.id === id);
+        el.disabled = true;
+        el.textContent = "Escribiendo la receta…";
+        try {
+          await callAI({ action: "recipe", item_id: id });
+        } catch (e) {
+          el.disabled = false;
+          el.textContent = "Escribir la receta con IA";
+          throw e;
+        }
+        await loadMenu();
+        render();
+        return x && dishModal(x.day, x.meal);
+      }
       case "to-shop": return await menuToShop();
       case "shop-edit": return shopEditModal(id);
       case "dia-shop": return await diaShop();
@@ -1067,6 +1095,7 @@ document.addEventListener("submit", async (e) => {
           const patch = { dish, notes };
           if (variant) patch.members = members;
           if (prev?.dish !== dish || (variant && !sameMembers)) patch.ingredients = null;
+          if (prev?.dish !== dish && prev?.recipe) patch.recipe = null;
           check(await sb.from("menu_items").update(patch).eq("id", id));
         } else if (dish) {
           check(await sb.from("menu_items").insert({
